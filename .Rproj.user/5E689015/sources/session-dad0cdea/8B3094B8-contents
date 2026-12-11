@@ -1,0 +1,141 @@
+# app.R — веб-приложение «Табель учёта рабочего времени» (R + Shiny)
+library(shiny)
+library(bslib)
+library(DT)
+library(openxlsx2)
+
+source("tabel_core.R", encoding = "UTF-8")
+source("tabel_io.R",   encoding = "UTF-8")
+
+ru_months <- c("январь", "февраль", "март", "апрель", "май", "июнь",
+               "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
+
+soon <- function(text) card(card_body(p(text), p(class = "text-muted", "Эта вкладка будет добавлена на следующем шаге.")))
+
+ui <- page_navbar(
+  title = "Табель учёта рабочего времени",
+  theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#1F4E79"),
+
+  nav_panel("Состав подразделения",
+            soon("Список сотрудников, добавление, увольнение, графики и отпуска.")),
+  nav_panel("Редактирование и расчёт табеля",
+            soon("Интерактивный табель выбранного месяца, автозаполнение по составу подразделения.")),
+  nav_panel("БД табелей",
+            soon("Список сохранённых табелей, просмотр и выгрузка.")),
+
+  nav_panel("Обработка произвольного табеля",
+    layout_sidebar(
+      sidebar = sidebar(width = 320,
+        fileInput("file4", "Файл табеля (.xlsx)", accept = ".xlsx", buttonLabel = "Выбрать…", placeholder = "файл не выбран"),
+        selectInput("month4", "Месяц", choices = setNames(1:12, ru_months),
+                    selected = as.integer(format(Sys.Date(), "%m"))),
+        numericInput("year4", "Год", value = as.integer(format(Sys.Date(), "%Y")), min = 1900, max = 2100, step = 1),
+        hr(),
+        actionButton("calc4",  "Рассчитать итоги", class = "btn-primary w-100"),
+        actionButton("check4", "Проверить табель", class = "btn-outline-primary w-100 mt-2"),
+        hr(),
+        downloadButton("dl_filled", "Скачать заполненный .xlsx", class = "w-100"),
+        downloadButton("dl_marked", "Скачать с подсветкой ошибок", class = "w-100 mt-2")
+      ),
+      uiOutput("msg4"),
+      card(card_header("Загруженный табель"), DTOutput("view4")),
+      card(card_header("Рассчитанные итоги"), DTOutput("calc_out")),
+      card(card_header("Результат проверки"), uiOutput("check_msg"), DTOutput("check_out"))
+    )),
+
+  nav_panel("Помощь",
+    card(card_body(
+      h4("Для чего приложение"),
+      p("Автоматически считает и проверяет итоги табеля учёта рабочего времени (форма ОКУД 0504421) в файлах .xlsx."),
+      h4("Вкладки"),
+      tags$ul(
+        tags$li(strong("Состав подразделения"), " — сотрудники, их графики и отпуска."),
+        tags$li(strong("Редактирование и расчёт табеля"), " — табель за месяц, ручные правки, автозаполнение."),
+        tags$li(strong("БД табелей"), " — сохранённые табели."),
+        tags$li(strong("Обработка произвольного табеля"), " — загрузите .xlsx, нажмите «Рассчитать итоги» или «Проверить табель» и скачайте результат.")),
+      h4("Коды"),
+      tags$ul(tags$li("Ф — явка (рабочий день)"), tags$li("В — выходной"), tags$li("О — отпуск"),
+              tags$li("пустая ячейка — не состоял в трудовых отношениях; возможны и другие коды")),
+      h4("Время"),
+      p("Формат Ч,ММ: «7,15» — 7 часов 15 минут (разделитель — запятая или точка). Часы и минуты суммируются отдельно, каждые 60 минут переходят в час."),
+      h4("Отпуска"),
+      p("Формат dd.mm-dd.mm[, dd.mm-dd.mm]. Пусто — без отпуска; «01.07-14.07»; «10.05-23.05, 05.10-18.10»."),
+      h4("Итоговые столбцы"),
+      p("Дни по кодам выводятся как «Ф-10, О-4»: считаются все коды, кроме «В» и пустых ячеек.")
+    ))),
+
+  nav_panel("О программе",
+    card(card_body(
+      h4("О разработчике"),
+      p("ФИО: Давыдов И. А."), p("Группа: ББ-407, СибГУТИ"),
+      p("Контакты: укажите e-mail / Telegram"),
+      if (file.exists("www/photo.jpg")) img(src = "photo.jpg", style = "max-width:200px;border-radius:8px;"),
+      h4("Технологии"),
+      p("R, Shiny, bslib (оформление), DT (интерактивные таблицы), openxlsx2 (чтение и запись xlsx).")
+    )))
+)
+
+server <- function(input, output, session) {
+
+  tab <- reactive({
+    req(input$file4)
+    tryCatch(read_tabel(input$file4$datapath),
+             error = function(e) { showNotification(conditionMessage(e), type = "error", duration = 10); NULL })
+  })
+
+  calc_res  <- reactiveVal(NULL)
+  check_res <- reactiveVal(NULL)
+  observeEvent(input$file4, { calc_res(NULL); check_res(NULL) })
+
+  output$msg4 <- renderUI({
+    t <- req(tab())
+    mism <- t$n_days != days_in_month(input$year4, as.integer(input$month4))
+    tagList(
+      div(class = "alert alert-info",
+          sprintf("Сотрудников: %d. Дней в табеле: %d. Заполнено: %s.", length(t$rows), t$n_days,
+                  if (t$half) "первая половина месяца" else "весь месяц")),
+      if (mism) div(class = "alert alert-warning",
+          sprintf("Выбранный месяц (%s %d) имеет %d дн., а в файле %d.", ru_months[as.integer(input$month4)],
+                  input$year4, days_in_month(input$year4, as.integer(input$month4)), t$n_days)),
+      if (t$ambiguous > 0) div(class = "alert alert-warning",
+          sprintf("Ячеек с одной цифрой минут: %d (например «6.3»). Считаются как 3 минуты; если имелось в виду 6,30 — проверьте вручную.", t$ambiguous))
+    )
+  })
+
+  output$view4 <- renderDT({
+    datatable(tabel_view(req(tab())), rownames = FALSE, selection = "none",
+              options = list(scrollX = TRUE, pageLength = 20, ordering = FALSE, dom = "tip"))
+  })
+
+  observeEvent(input$calc4, { calc_res(totals_table(req(tab()))) })
+  output$calc_out <- renderDT({
+    datatable(req(calc_res()), rownames = FALSE, selection = "none", options = list(dom = "t", scrollX = TRUE))
+  })
+
+  observeEvent(input$check4, {
+    er <- check_tabel(req(tab()))
+    check_res(if (is.null(er)) data.frame() else er)
+  })
+  output$check_msg <- renderUI({
+    er <- check_res(); if (is.null(er)) return(p(class = "text-muted", "Нажмите «Проверить табель»."))
+    if (nrow(er) == 0) div(class = "alert alert-success", "Расхождений не найдено.")
+    else div(class = "alert alert-danger", sprintf("Найдено расхождений: %d.", nrow(er)))
+  })
+  output$check_out <- renderDT({
+    er <- req(check_res()); req(nrow(er) > 0)
+    lbl <- c(first_time = "Часы 1–15", first_stats = "Дни/коды 1–15",
+             total_time = "Часы за месяц", total_stats = "Дни/коды за месяц")
+    datatable(data.frame("Сотрудник" = er$employee, "Поле" = unname(lbl[er$field]),
+                         "В файле" = er$given, "Должно быть" = er$expected, check.names = FALSE),
+              rownames = FALSE, selection = "none", options = list(dom = "tip"))
+  })
+
+  output$dl_filled <- downloadHandler(
+    filename = function() paste0("zapolnen_", input$file4$name),
+    content  = function(file) write_totals(req(tab()), file))
+  output$dl_marked <- downloadHandler(
+    filename = function() paste0("oshibki_", input$file4$name),
+    content  = function(file) write_marked(req(tab()), file))
+}
+
+shinyApp(ui, server)
